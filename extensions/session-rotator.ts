@@ -13,6 +13,7 @@ const DEFAULT_THRESHOLD = 1_000_000;
 interface Config {
   enabled?: boolean;
   thresholdTokens?: number;
+  rotationMessage?: string;
 }
 
 interface Handoff {
@@ -28,6 +29,7 @@ interface Handoff {
   progressLocation: string;
   nextAction: string;
   notes?: string;
+  progressMessage: string;
 }
 
 function asRecord(value: unknown): Record<string, any> {
@@ -117,6 +119,34 @@ function formatTokens(value: number): string {
   return new Intl.NumberFormat("en-US").format(Math.floor(value));
 }
 
+function normalizeOneSentence(value: string, fallback: string): string {
+  const cleaned = value.replace(/\s+/g, " ").trim();
+  const source = cleaned || fallback.replace(/\s+/g, " ").trim();
+  // Keep this as a compact progress cue, not another full handoff summary.
+  const firstSentence = source.match(/^(.+?[.!?])(?:\s|$)/)?.[1] ?? source;
+  const capped = firstSentence.slice(0, 500).trim();
+  return /[.!?]$/.test(capped) ? capped : `${capped}.`;
+}
+
+function parseRotationMessage(raw: string): string | undefined {
+  const value = raw.trim();
+  if (!value) return "";
+  if (value.toLowerCase() === "clear") return "";
+  if (value.startsWith('"')) {
+    try {
+      const parsed: unknown = JSON.parse(value);
+      if (typeof parsed !== "string") return undefined;
+      return parsed.trim();
+    } catch {
+      return undefined;
+    }
+  }
+  if (value.startsWith("'") && value.endsWith("'") && value.length >= 2) {
+    return value.slice(1, -1).trim();
+  }
+  return value;
+}
+
 function recoverUsage(entries: unknown[]): UsageAccountingState {
   let state: UsageAccountingState = { totalInputTokens: 0 };
   for (const rawEntry of entries) {
@@ -146,6 +176,7 @@ export default function (pi: ExtensionAPI) {
   let inputTokens = 0;
   let lastPromptInputTokens: number | undefined;
   let thresholdTokens = DEFAULT_THRESHOLD;
+  let rotationMessage = "";
   let enabled = true;
   let configPath = join(homedir(), ".pi", "agent", "session-rotator.json");
   let pendingHandoff: Handoff | undefined;
@@ -161,6 +192,7 @@ export default function (pi: ExtensionAPI) {
     thresholdTokens = typeof config.thresholdTokens === "number" && config.thresholdTokens >= 1_000
       ? Math.floor(config.thresholdTokens)
       : DEFAULT_THRESHOLD;
+    rotationMessage = typeof config.rotationMessage === "string" ? config.rotationMessage.trim() : "";
   }
 
   function due(): boolean {
@@ -240,7 +272,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "rotate_session",
     label: "Rotate session",
-    description: "After meaningful progress on one bounded unit inside an active GLLA /goal task (for example, one function in a very large task), rotate into a fresh Pi session and immediately resume the same goal. The parent GLLA task does NOT need to be complete. Use the project's existing progress tracker; never create a separate rotator ledger. Call only at a durable boundary, not during an active edit or tool operation. After calling, give the user at most 1–2 concise sentences describing the work unit and verification. Below the token threshold rotation is optional; above it rotation is required at the next safe unit boundary if work remains.",
+    description: "After meaningful progress on one bounded unit inside an active GLLA /goal task (for example, one function in a very large task), rotate into a fresh Pi session and immediately resume the same goal. The parent GLLA task does NOT need to be complete. Use the project's existing progress tracker; never create a separate rotator ledger. Call only at a durable boundary, not during an active edit or tool operation. Supply `summary` as one concise sentence describing the work unit and its verification; this is passed to the new session. After calling, give the user at most 1–2 concise sentences. Below the token threshold rotation is optional; above it rotation is required at the next safe unit boundary if work remains.",
     parameters: Type.Object({
       parentTask: Type.String({ description: "The active GLLA task that is continuing across sessions. Explicitly state that it remains open if it is not complete." }),
       workUnit: Type.String({ description: "The function, subtask, or bounded unit just completed, or the meaningful checkpoint reached. This is not necessarily a completed GLLA task." }),
@@ -248,6 +280,7 @@ export default function (pi: ExtensionAPI) {
       verification: Type.String({ description: "Tests, checks, evidence, or other verification performed and their real results." }),
       progressLocation: Type.String({ description: "Where the project already records completed/pending work (file, issue, checklist, inventory, or other source of truth). Do not create a new tracking file for the rotator." }),
       nextAction: Type.String({ description: "The next unit to work on, or the rule for selecting it from the project's existing progress tracker." }),
+      summary: Type.String({ description: "Required: one concise sentence (ideally 15–30 words) describing the work just completed and its verification. This is shown to the new session as the previous-rotation progress message." }),
       notes: Type.Optional(Type.String({ description: "Important constraints, discoveries, files, or caveats the next session needs." })),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -263,8 +296,9 @@ export default function (pi: ExtensionAPI) {
       const verification = String(params.verification ?? "").trim();
       const progressLocation = String(params.progressLocation ?? "").trim();
       const nextAction = String(params.nextAction ?? "").trim();
-      if (!parentTask || !workUnit || !progress || !verification || !progressLocation || !nextAction) {
-        return { content: [{ type: "text", text: "A complete handoff requires parentTask, workUnit, progress, verification, progressLocation, and nextAction." }], isError: true };
+      const summary = String(params.summary ?? "").trim();
+      if (!parentTask || !workUnit || !progress || !verification || !progressLocation || !nextAction || !summary) {
+        return { content: [{ type: "text", text: "A complete handoff requires parentTask, workUnit, progress, verification, progressLocation, nextAction, and a one-sentence summary." }], isError: true };
       }
       pendingHandoff = {
         createdAt: new Date().toISOString(),
@@ -278,6 +312,10 @@ export default function (pi: ExtensionAPI) {
         verification,
         progressLocation,
         nextAction,
+        progressMessage: normalizeOneSentence(
+          summary,
+          `Completed ${workUnit}; verification: ${verification}.`,
+        ),
         notes: params.notes ? String(params.notes) : undefined,
       };
       pi.appendEntry(PENDING_ENTRY, { status: "pending", handoff: pendingHandoff, timestamp: Date.now() });
@@ -291,6 +329,10 @@ export default function (pi: ExtensionAPI) {
   async function performRotation(ctx: any) {
     if (!pendingHandoff) return;
     const handoff = pendingHandoff;
+    const progressMessage = normalizeOneSentence(
+      handoff.progressMessage ?? "",
+      `${handoff.workUnit}: ${handoff.progress}. Verification: ${handoff.verification}.`,
+    );
     const parentSession = ctx.sessionManager.getSessionFile() ?? undefined;
     const handoffText = [
       "# GLLA session handoff",
@@ -337,6 +379,20 @@ export default function (pi: ExtensionAPI) {
       const result = await ctx.newSession({
       parentSession,
       setup: async (sessionManager: any) => {
+        // The configured rotation message is a genuine user message in every
+        // replacement session, ahead of the progress cue and structured handoff.
+        if (rotationMessage) {
+          sessionManager.appendMessage({
+            role: "user",
+            content: [{ type: "text", text: rotationMessage }],
+            timestamp: Date.now(),
+          });
+        }
+        sessionManager.appendMessage({
+          role: "user",
+          content: [{ type: "text", text: `Previous rotation progress: ${progressMessage}` }],
+          timestamp: Date.now(),
+        });
         sessionManager.appendMessage({
           role: "user",
           content: [{ type: "text", text: handoffText }],
@@ -392,7 +448,8 @@ export default function (pi: ExtensionAPI) {
       const action = (parts[0] ?? "status").toLowerCase();
       if (action === "status") {
         const pending = pendingHandoff ? "; handoff pending" : "";
-        ctx.ui.notify(`Session rotation ${enabled ? "enabled" : "disabled"}: ${formatTokens(inputTokens)} / ${formatTokens(thresholdTokens)} new input tokens (reused context excluded)${due() ? " (rotation required at next item boundary)" : " (optional rotation)"}${pending}`, due() ? "warning" : "info");
+        const messageState = rotationMessage ? "; custom rotation message configured" : "; no custom rotation message";
+        ctx.ui.notify(`Session rotation ${enabled ? "enabled" : "disabled"}: ${formatTokens(inputTokens)} / ${formatTokens(thresholdTokens)} new input tokens (reused context excluded)${due() ? " (rotation required at next item boundary)" : " (optional rotation)"}${messageState}${pending}`, due() ? "warning" : "info");
         return;
       }
       if (action === "set" || action === "threshold") {
@@ -407,6 +464,27 @@ export default function (pi: ExtensionAPI) {
         notifiedThreshold = false;
         updateStatus(ctx);
         ctx.ui.notify(`Session rotation consideration threshold set to ${formatTokens(thresholdTokens)} new input tokens (reused context excluded).`, "info");
+        return;
+      }
+      if (action === "message") {
+        const rawMessage = args.trim().replace(/^message\b/i, "").trim();
+        if (!rawMessage) {
+          ctx.ui.notify(rotationMessage ? `Rotation message: ${rotationMessage}` : "No custom rotation message configured. Use /rotation message \"your instruction\" or /rotation message clear.", "info");
+          return;
+        }
+        const parsedMessage = parseRotationMessage(rawMessage);
+        if (parsedMessage === undefined) {
+          ctx.ui.notify('Could not parse the message. Use /rotation message "your instruction" (JSON-style double quotes) or /rotation message clear.', "error");
+          return;
+        }
+        if (parsedMessage.length > 4_000) {
+          ctx.ui.notify("Rotation message is too long (maximum 4,000 characters).", "error");
+          return;
+        }
+        rotationMessage = parsedMessage;
+        const config = readJson(configPath) ?? {};
+        writeJsonAtomic(configPath, { ...config, enabled, thresholdTokens, rotationMessage });
+        ctx.ui.notify(rotationMessage ? "Custom user message will be included at the beginning of every new rotation session." : "Custom rotation message cleared.", "info");
         return;
       }
       if (action === "enable" || action === "disable") {
@@ -426,7 +504,7 @@ export default function (pi: ExtensionAPI) {
         await performRotation(ctx);
         return;
       }
-      ctx.ui.notify("Usage: /rotation [status|set 1m|enable|disable|recover]", "info");
+      ctx.ui.notify('Usage: /rotation [status|set 1m|message "your instruction"|message clear|enable|disable|recover]', "info");
     },
   });
 

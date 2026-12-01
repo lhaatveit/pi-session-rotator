@@ -44,6 +44,7 @@ Before rotating:
   - `verification`: tests/checks run and their real outcomes;
   - `progressLocation`: the existing project file, issue, checklist, or other source that records which units are done and what remains. Do not invent a new tracking file;
   - `nextAction`: the next unit to pick up, or the rule for finding it in the existing tracker;
+  - `summary`: one sentence (ideally 15–30 words) stating what this session just accomplished and the actual verification result. This becomes the concise previous-rotation progress message in the new session;
   - `notes`: constraints, discoveries, caveats, and anything not obvious from the repository.
 
 After calling the tool, do not start another item in the old session. The extension waits for Pi to settle, creates a child session, injects a structured handoff, and invokes GLLA's `/goal resume` command. The new session must begin executing the next unprocessed unit immediately after reconciling the handoff; do not merely summarize, ask permission, or wait for another user prompt.
@@ -52,7 +53,7 @@ In the old session, keep the user-facing final response to **one or two sentence
 
 ## Fresh-session behavior
 
-The new session receives a short handoff, not the old conversation transcript and not a duplicate task ledger. Reconcile it with the repository, the project's existing progress tracker, and GLLA state. Verify the reported unit/checkpoint, then immediately resume the same goal and continue the same still-open parent task at the next unit indicated by the project's source of truth. Do not restart from the first function, create a new goal, or ask the user for permission. Do not create or maintain any rotator-owned micro-task list.
+Pi creates a genuinely new session, so the normal system prompt, project instructions, and discovered skills are loaded again; this extension does not copy the old conversation transcript. At the start of every rotation, the extension first inserts the user's configured `/rotation message` (if one is set), then a one-sentence progress message from the previous session, followed by the structured handoff. Treat the configured message as an additional user instruction for every replacement session. Reconcile the handoff with the repository, the project's existing progress tracker, and GLLA state. Verify the reported unit/checkpoint, then immediately resume the same goal and continue the same still-open parent task at the next unit indicated by the project's source of truth. Do not restart from the first function, create a new goal, or ask the user for permission. Do not create or maintain any rotator-owned micro-task list.
 
 ## Compaction coexistence
 

@@ -1,4 +1,5 @@
 {
   "enabled": true,
-  "thresholdTokens": 1000000
+  "thresholdTokens": 1000000,
+  "rotationMessage": "Focus on making a meaningful improvement to the Ghidra project"
 }

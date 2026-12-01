@@ -31,6 +31,11 @@ Reload Pi (`/reload`) or restart it. Install/load this extension **after** GLLA 
 ```text
 /rotation status       Show current session input-token count and whether rotation is optional or required
 /rotation set 1m       Set threshold (k, m, and g suffixes supported)
+/rotation message "Focus on making a meaningful improvement to the Ghidra project"
+                       Add a user-style instruction at the start of every replacement session
+/rotation message     Show the current custom message
+/rotation message clear
+                       Remove the custom message
 /rotation enable       Enable automatic rotation
 /rotation disable      Disable automatic rotation
 /rotation recover      Complete a handoff left pending by an interrupted rotation
@@ -41,7 +46,8 @@ The threshold can also be configured in `~/.pi/agent/session-rotator.json`:
 ```json
 {
   "enabled": true,
-  "thresholdTokens": 1000000
+  "thresholdTokens": 1000000,
+  "rotationMessage": "Focus on making a meaningful improvement to the Ghidra project"
 }
 ```
 
@@ -60,7 +66,7 @@ A project-local `.pi/session-rotator.json` overrides the global file. Example:
 - The extension does not decide whether a unit or task is complete. The model uses the `glla-session-rotation` skill, the project's existing progress tracker, and GLLA state to decide when it has made meaningful progress and reached a good stopping point. Below the threshold, rotation is optional; at/above it, rotation is required at the next safe unit boundary if work remains. The model must update the project's existing progress source and provide honest verification before calling `rotate_session`.
 - The extension deliberately does not disable or replace GLLA compaction.
 - Usage totals depend on provider usage metadata. For providers with cache accounting, reused cache-read tokens are excluded. For providers without cache accounting (common with local OpenAI-compatible servers), the extension estimates newly introduced tokens from the increase in prompt size between requests; after compaction or a shorter context it resets the prompt-size baseline. This avoids repeatedly counting the entire conversation, but the delta is necessarily approximate if the provider does not expose per-message token counts.
-- The new session is linked to its parent. Its handoff is reconciled against the repository, the project's existing progress tracker, and GLLA state before immediately continuing the same parent task at the next unit. No rotator-owned task ledger is created. The old session gives the user only a 1–2 sentence work-unit note when rotating.
+- The new session is linked to its parent and loads Pi's regular system prompt and skills. If configured, `rotationMessage` is inserted as a user message at the beginning of every replacement session. The extension also inserts a one-sentence summary of the previous rotation and the structured handoff before automatically resuming `/goal`. The handoff is reconciled against the repository, the project's existing progress tracker, and GLLA state before continuing the same parent task. No rotator-owned task ledger is created. The old session gives the user only a 1–2 sentence work-unit note when rotating.
 
 ## Compatibility
 
