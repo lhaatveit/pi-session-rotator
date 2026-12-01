@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 const EXTENSION_ID = "session-rotator";
 const USAGE_ENTRY = "session-rotator-usage";
 const PENDING_ENTRY = "session-rotator-pending";
+const ROTATION_COUNT_ENTRY = "session-rotator-count";
 const DEFAULT_THRESHOLD = 1_000_000;
 
 interface Config {
@@ -159,6 +160,19 @@ function recoverUsage(entries: unknown[]): UsageAccountingState {
   return state;
 }
 
+function recoverRotationCount(entries: unknown[]): number {
+  let count = 0;
+  for (const rawEntry of entries) {
+    const entry = asRecord(rawEntry);
+    if (entry.customType !== ROTATION_COUNT_ENTRY) continue;
+    const data = asRecord(entry.data);
+    if (typeof data.count === "number" && Number.isFinite(data.count) && data.count >= 0) {
+      count = Math.max(count, Math.floor(data.count));
+    }
+  }
+  return count;
+}
+
 function recoverPending(entries: unknown[]): Handoff | undefined {
   let pending: Handoff | undefined;
   for (const rawEntry of entries) {
@@ -174,6 +188,7 @@ function recoverPending(entries: unknown[]): Handoff | undefined {
 
 export default function (pi: ExtensionAPI) {
   let inputTokens = 0;
+  let rotationCount = 0;
   let lastPromptInputTokens: number | undefined;
   let thresholdTokens = DEFAULT_THRESHOLD;
   let rotationMessage = "";
@@ -202,7 +217,7 @@ export default function (pi: ExtensionAPI) {
   function updateStatus(ctx: { ui: any }) {
     const remaining = Math.max(0, thresholdTokens - inputTokens);
     const state = !enabled ? "off" : due() ? "ROTATION DUE" : `${formatTokens(remaining)} tokens left`;
-    ctx.ui.setStatus(EXTENSION_ID, `rotate: ${state}`);
+    ctx.ui.setStatus(EXTENSION_ID, `rotate #${rotationCount}: ${state}`);
   }
 
   function notify(ctx: { hasUI?: boolean; ui: any }, message: string, level: "info" | "warning" | "error" = "info") {
@@ -215,6 +230,7 @@ export default function (pi: ExtensionAPI) {
     const entries = ctx.sessionManager.getBranch() as unknown[];
     const recoveredUsage = recoverUsage(entries);
     inputTokens = recoveredUsage.totalInputTokens;
+    rotationCount = recoverRotationCount(entries);
     lastPromptInputTokens = recoveredUsage.lastPromptInputTokens;
     pendingHandoff = recoverPending(entries);
     internalCommandQueued = false;
@@ -329,6 +345,7 @@ export default function (pi: ExtensionAPI) {
   async function performRotation(ctx: any) {
     if (!pendingHandoff) return;
     const handoff = pendingHandoff;
+    const nextRotationCount = rotationCount + 1;
     const progressMessage = normalizeOneSentence(
       handoff.progressMessage ?? "",
       `${handoff.workUnit}: ${handoff.progress}. Verification: ${handoff.verification}.`,
@@ -338,6 +355,7 @@ export default function (pi: ExtensionAPI) {
       "# GLLA session handoff",
       "",
       `Created: ${handoff.createdAt}`,
+      `Rotation number: ${nextRotationCount}`,
       `Previous session newly introduced input tokens: ${formatTokens(handoff.inputTokens)} / ${formatTokens(handoff.thresholdTokens)}`,
       `Working directory: ${handoff.cwd}`,
       "",
@@ -379,6 +397,9 @@ export default function (pi: ExtensionAPI) {
       const result = await ctx.newSession({
       parentSession,
       setup: async (sessionManager: any) => {
+        // Keep a lineage-wide rotation counter in a custom session entry.
+        // It survives compaction and is inherited explicitly by each replacement.
+        sessionManager.appendCustomEntry(ROTATION_COUNT_ENTRY, { count: nextRotationCount, timestamp: Date.now() });
         // The configured rotation message is a genuine user message in every
         // replacement session, ahead of the progress cue and structured handoff.
         if (rotationMessage) {
@@ -411,6 +432,8 @@ export default function (pi: ExtensionAPI) {
         return;
       }
       pendingHandoff = undefined;
+      // The replacement session restores the incremented count from its custom entry.
+      // Do not use the old ctx/pi after ctx.newSession() succeeds.
     } catch (error) {
       pi.appendEntry(PENDING_ENTRY, { status: "pending", handoff, timestamp: Date.now() });
       throw error;
@@ -449,7 +472,25 @@ export default function (pi: ExtensionAPI) {
       if (action === "status") {
         const pending = pendingHandoff ? "; handoff pending" : "";
         const messageState = rotationMessage ? "; custom rotation message configured" : "; no custom rotation message";
-        ctx.ui.notify(`Session rotation ${enabled ? "enabled" : "disabled"}: ${formatTokens(inputTokens)} / ${formatTokens(thresholdTokens)} new input tokens (reused context excluded)${due() ? " (rotation required at next item boundary)" : " (optional rotation)"}${messageState}${pending}`, due() ? "warning" : "info");
+        ctx.ui.notify(`Session rotation #${rotationCount} ${enabled ? "enabled" : "disabled"}: ${formatTokens(inputTokens)} / ${formatTokens(thresholdTokens)} new input tokens (reused context excluded)${due() ? " (rotation required at next item boundary)" : " (optional rotation)"}${messageState}${pending}`, due() ? "warning" : "info");
+        return;
+      }
+      if (action === "now" || action === "rotate" || action === "manual") {
+        if (!enabled) {
+          ctx.ui.notify("Session rotation is disabled. Use /rotation enable first.", "warning");
+          return;
+        }
+        if (pendingHandoff) {
+          ctx.ui.notify("A rotation handoff is already pending.", "warning");
+          return;
+        }
+        // A manual request asks the agent to prepare a truthful, safe GLLA
+        // handoff. It does not cut across an active edit or invent progress.
+        await ctx.waitForIdle();
+        await ctx.sendUserMessage(
+          "The user requested a manual session rotation now. Use the glla-session-rotation skill. First inspect the active GLLA /goal and current work. If an operation is in progress or the repository is not at a recoverable point, finish only enough work to reach a safe, meaningful checkpoint. Update the project's existing progress tracker and GLLA state as appropriate. If meaningful work remains in the same /goal, call rotate_session with a complete, accurate handoff and a one-sentence summary; do not start another work unit before rotating. The new session will resume the same /goal. If the goal is actually complete and GLLA should perform its normal audit/completion flow, do not rotate merely because the user requested it; explain why. Do not create a separate task ledger. Keep the user-facing response to at most two sentences.",
+          { expandPromptTemplates: true },
+        );
         return;
       }
       if (action === "set" || action === "threshold") {
@@ -504,7 +545,7 @@ export default function (pi: ExtensionAPI) {
         await performRotation(ctx);
         return;
       }
-      ctx.ui.notify('Usage: /rotation [status|set 1m|message "your instruction"|message clear|enable|disable|recover]', "info");
+      ctx.ui.notify('Usage: /rotation [status|now|set 1m|message "your instruction"|message clear|enable|disable|recover]', "info");
     },
   });
 

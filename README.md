@@ -18,18 +18,21 @@ Reload Pi (`/reload`) or restart it. Install/load this extension **after** GLLA 
 
 - Cumulative input-token threshold: **1,000,000 per Pi session**.
 - Counts newly introduced prompt tokens, not repeated full-context request totals. For cache-aware providers it adds uncached `input + cacheWrite` and excludes `cacheRead` (reused history). For providers that report only full prompt size, it counts the increase from the previous request and resets the baseline when prompt size drops after compaction. `cacheWrite1h` is a subset of `cacheWrite` and is not double-counted.
-- The counter survives compaction within the session and resets in a genuinely new session.
+- The input-token counter survives compaction within the session and resets in a genuinely new session. A separate rotation counter follows the parent/child rotation lineage and is preserved in a non-context custom session entry.
 - For local OpenAI-compatible servers that report the full prompt on every request but do not expose cache accounting, the extension uses prompt-size deltas. Example: requests reporting 30k, 35k, and 42k input tokens contribute 30k + 5k + 7k = 42k, not 107k. If compaction reduces the prompt to 12k, that becomes the new baseline; the next 14k request contributes another 2k.
 - The threshold is a **decision threshold**, not an automatic rotation timer. Below it, the model may rotate proactively at a useful work-unit boundary or continue. At/above it, the model must finish the current bounded unit (or reach a durable checkpoint) and rotate before starting another unit. It never interrupts a running tool or edit.
 - A GLLA task can span many sessions. For large enumerated work such as fixing 1,000 functions, the model normally handles one function or one tightly coupled slice, updates the project's existing progress tracker, and considers rotating. The parent GLLA task remains open until its real acceptance criteria are satisfied.
 - The rotator does **not** create or maintain a separate task list, micro-frontier, or progress ledger. The project itself remains the source of truth for completed and pending work. The handoff contains only the parent task, the just-finished unit/checkpoint, verification, the location of the existing progress tracker, and the next unit/selection rule.
 - Once the model records progress in the project's existing tracking source and calls `rotate_session`, the extension waits for Pi to settle, creates a child session, injects a short handoff, and invokes `/goal resume` immediately. The replacement session reconciles the project tracker and continues the same still-open task without waiting for another user prompt. The old session responds with at most 1–2 concise sentences describing the unit just finished and its verification outcome.
+- `/rotation now` is the manual trigger. It sends an instruction to the agent to use the rotation skill, finish or checkpoint only enough work to reach a safe boundary, update the project's existing progress source, then call `rotate_session`. It does not cut off an in-progress edit or fabricate a handoff. It is intended for an active GLLA `/goal`.
+- The footer status displays `rotate #N`, where `N` is the number of successful rotations in the current parent/child session lineage. The count increments only when a replacement session is successfully created; it is stored as extension metadata, not in the LLM context, and survives compaction.
 - GLLA's compactor remains enabled. Compaction and session rotation are separate mechanisms.
 
 ## Commands
 
 ```text
-/rotation status       Show current session input-token count and whether rotation is optional or required
+/rotation status       Show rotation number, current session input-token count, and whether rotation is optional or required
+/rotation now          Ask the agent to reach a safe checkpoint and rotate the active GLLA /goal
 /rotation set 1m       Set threshold (k, m, and g suffixes supported)
 /rotation message "Focus on making a meaningful improvement to the Ghidra project"
                        Add a user-style instruction at the start of every replacement session

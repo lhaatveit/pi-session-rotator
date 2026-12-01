@@ -55,6 +55,10 @@ In the old session, keep the user-facing final response to **one or two sentence
 
 Pi creates a genuinely new session, so the normal system prompt, project instructions, and discovered skills are loaded again; this extension does not copy the old conversation transcript. At the start of every rotation, the extension first inserts the user's configured `/rotation message` (if one is set), then a one-sentence progress message from the previous session, followed by the structured handoff. Treat the configured message as an additional user instruction for every replacement session. Reconcile the handoff with the repository, the project's existing progress tracker, and GLLA state. Verify the reported unit/checkpoint, then immediately resume the same goal and continue the same still-open parent task at the next unit indicated by the project's source of truth. Do not restart from the first function, create a new goal, or ask the user for permission. Do not create or maintain any rotator-owned micro-task list.
 
+## Manual rotation
+
+When the user invokes `/rotation now`, treat it as an explicit request to rotate the active GLLA `/goal` at the next safe boundary. Finish or checkpoint only enough work to make the repository recoverable, update the project's existing progress tracker, then call `rotate_session` with a truthful handoff if meaningful work remains. Do not interrupt active edits or invent progress. If the goal is genuinely complete and GLLA should perform its normal audit/completion flow, do not rotate pointlessly.
+
 ## Compaction coexistence
 
 GLLA's existing compactor remains enabled and independent. If compaction occurs before a safe rotation boundary, continue normally; the cumulative session token counter remains above threshold, so rotation is still required after the current item is completed. Do not disable compaction or attempt to replace its supervisor.
