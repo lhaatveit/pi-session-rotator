@@ -21,9 +21,11 @@ interface Handoff {
   sessionId: string;
   inputTokens: number;
   thresholdTokens: number;
-  completedItem: string;
+  parentTask: string;
+  workUnit: string;
   progress: string;
   verification: string;
+  progressLocation: string;
   nextAction: string;
   notes?: string;
 }
@@ -189,7 +191,7 @@ export default function (pi: ExtensionAPI) {
     if (pendingHandoff) {
       notify(ctx, "A session rotation handoff is pending. Run /rotation recover to complete it.", "warning");
     } else if (due()) {
-      notify(ctx, `Session new-input-token threshold reached (${formatTokens(inputTokens)} / ${formatTokens(thresholdTokens)}). Finish the current GLLA work item, then rotate.`, "warning");
+      notify(ctx, `Session new-input-token threshold reached (${formatTokens(inputTokens)} / ${formatTokens(thresholdTokens)}). Finish the current work unit inside the GLLA task, then rotate.`, "warning");
       notifiedThreshold = true;
     }
   });
@@ -223,27 +225,29 @@ export default function (pi: ExtensionAPI) {
     updateStatus(ctx);
     if (due() && !notifiedThreshold) {
       notifiedThreshold = true;
-      notify(ctx, `Session new-input-token rotation threshold reached (${formatTokens(inputTokens)} / ${formatTokens(thresholdTokens)}). Finish the current GLLA work item, then rotate.`, "warning");
+      notify(ctx, `Session new-input-token rotation threshold reached (${formatTokens(inputTokens)} / ${formatTokens(thresholdTokens)}). Finish the current work unit inside the GLLA task, then rotate.`, "warning");
     }
   });
 
   pi.on("before_agent_start", (event) => {
-    const base = `\n\n<session-rotation-policy>\nWhen working on an active GLLA /goal, work sequentially through its frontier of open work items: choose one item, carry it to a stable and verifiable stopping point, record its status/evidence in GLLA, and only then move to another item. Avoid spreading partial implementation across several open items. At each completed item boundary, consider whether a fresh session would reduce accumulated-context errors. You may call rotate_session before the token threshold if rotation is useful; otherwise continue in the current session. Session rotation is independent of GLLA compaction; ordinary compaction may still happen.\n</session-rotation-policy>`;
+    const base = `\n\n<session-rotation-policy>\nWhen working on an active GLLA /goal, work sequentially through one bounded unit inside the current GLLA task at a time (for example, one function in a large function-by-function task). Use the project's existing progress tracker/source of truth and GLLA state; never create or maintain a separate rotator-owned task list or ledger. After a function or other meaningful unit is complete and its progress is recorded in the project's existing tracking location, consider whether a fresh session would reduce accumulated-context errors. The parent GLLA task may remain open across many rotations. You may call rotate_session before the token threshold if rotation is useful; otherwise continue in the current session. Session rotation is independent of GLLA compaction; ordinary compaction may still happen.\n</session-rotation-policy>`;
     const dueInstruction = due()
-      ? `\n\n<session-rotation-due>\nThe new-input-token threshold for this Pi session has been reached (${formatTokens(inputTokens)} / ${formatTokens(thresholdTokens)}). This is now a mandatory rotation at the next safe GLLA item boundary, not an instruction to interrupt the current item. Do not begin another item after completing the current one. Record its status/evidence in GLLA, then call rotate_session with an accurate handoff if other open items remain. If the current item is not yet at a safe boundary, keep working until it is. If the goal has no remaining work, let GLLA complete its normal verification instead of rotating.\n</session-rotation-due>`
-      : `\n\n<session-rotation-budget>\nCurrent new session input (reused context excluded): ${formatTokens(inputTokens)} / ${formatTokens(thresholdTokens)} tokens. The threshold has not been reached. Rotation is optional: at a completed GLLA item boundary, use the glla-session-rotation skill to decide whether to rotate or continue. Do not rotate in the middle of an item merely to reset the counter.\n</session-rotation-budget>`;
+      ? `\n\n<session-rotation-due>\nThe new-input-token threshold for this Pi session has been reached (${formatTokens(inputTokens)} / ${formatTokens(thresholdTokens)}). This is now a mandatory rotation at the next safe work-unit boundary inside the current GLLA task, not an instruction to interrupt the current unit or to mark the parent task complete. Do not begin another function/sub-unit after reaching that boundary. Record progress in the project's existing source of truth and GLLA as appropriate, then call rotate_session with an accurate handoff if meaningful work remains. If the current unit is not yet at a safe boundary, keep working until it is. If the project's work inventory is exhausted and the parent task is ready for normal GLLA verification, let GLLA complete its normal flow instead of rotating.\n</session-rotation-due>`
+      : `\n\n<session-rotation-budget>\nCurrent new session input (reused context excluded): ${formatTokens(inputTokens)} / ${formatTokens(thresholdTokens)} tokens. The threshold has not been reached. Rotation is optional: after a bounded unit inside the current GLLA task is complete or at a meaningful durable checkpoint, use the glla-session-rotation skill to decide whether to rotate or continue. Do not rotate in the middle of an operation merely to reset the counter.\n</session-rotation-budget>`;
     return { systemPrompt: `${event.systemPrompt}${base}${dueInstruction}` };
   });
 
   pi.registerTool({
     name: "rotate_session",
     label: "Rotate session",
-    description: "After a GLLA /goal frontier item has been completed and recorded, rotate into a fresh Pi session and immediately resume the same goal. After calling this tool, give the user only 1–2 concise sentences stating what the just-finished item accomplished and its verification outcome. The model may rotate proactively below the token threshold; once the threshold is reached, rotation is required at the next safe item boundary if open items remain. Never use mid-item or to claim the whole goal is complete.",
+    description: "After meaningful progress on one bounded unit inside an active GLLA /goal task (for example, one function in a very large task), rotate into a fresh Pi session and immediately resume the same goal. The parent GLLA task does NOT need to be complete. Use the project's existing progress tracker; never create a separate rotator ledger. Call only at a durable boundary, not during an active edit or tool operation. After calling, give the user at most 1–2 concise sentences describing the work unit and verification. Below the token threshold rotation is optional; above it rotation is required at the next safe unit boundary if work remains.",
     parameters: Type.Object({
-      completedItem: Type.String({ description: "The exact GLLA work item just completed." }),
-      progress: Type.String({ description: "Concise description of changes and progress made for this item." }),
-      verification: Type.String({ description: "Tests, checks, evidence, or other verification performed and their results." }),
-      nextAction: Type.String({ description: "The next open frontier item to work on, or the immediate next step." }),
+      parentTask: Type.String({ description: "The active GLLA task that is continuing across sessions. Explicitly state that it remains open if it is not complete." }),
+      workUnit: Type.String({ description: "The function, subtask, or bounded unit just completed, or the meaningful checkpoint reached. This is not necessarily a completed GLLA task." }),
+      progress: Type.String({ description: "Concise description of changes and progress made, including important files or commits." }),
+      verification: Type.String({ description: "Tests, checks, evidence, or other verification performed and their real results." }),
+      progressLocation: Type.String({ description: "Where the project already records completed/pending work (file, issue, checklist, inventory, or other source of truth). Do not create a new tracking file for the rotator." }),
+      nextAction: Type.String({ description: "The next unit to work on, or the rule for selecting it from the project's existing progress tracker." }),
       notes: Type.Optional(Type.String({ description: "Important constraints, discoveries, files, or caveats the next session needs." })),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -253,12 +257,14 @@ export default function (pi: ExtensionAPI) {
       if (pendingHandoff) {
         return { content: [{ type: "text", text: "A session rotation is already pending. Finish the current response; the extension will perform it when Pi settles." }], isError: true };
       }
-      const completedItem = String(params.completedItem ?? "").trim();
+      const parentTask = String(params.parentTask ?? "").trim();
+      const workUnit = String(params.workUnit ?? "").trim();
       const progress = String(params.progress ?? "").trim();
       const verification = String(params.verification ?? "").trim();
+      const progressLocation = String(params.progressLocation ?? "").trim();
       const nextAction = String(params.nextAction ?? "").trim();
-      if (!completedItem || !progress || !verification || !nextAction) {
-        return { content: [{ type: "text", text: "A complete handoff requires completedItem, progress, verification, and nextAction." }], isError: true };
+      if (!parentTask || !workUnit || !progress || !verification || !progressLocation || !nextAction) {
+        return { content: [{ type: "text", text: "A complete handoff requires parentTask, workUnit, progress, verification, progressLocation, and nextAction." }], isError: true };
       }
       pendingHandoff = {
         createdAt: new Date().toISOString(),
@@ -266,15 +272,17 @@ export default function (pi: ExtensionAPI) {
         sessionId: ctx.sessionManager.getSessionId(),
         inputTokens,
         thresholdTokens,
-        completedItem,
+        parentTask,
+        workUnit,
         progress,
         verification,
+        progressLocation,
         nextAction,
         notes: params.notes ? String(params.notes) : undefined,
       };
       pi.appendEntry(PENDING_ENTRY, { status: "pending", handoff: pendingHandoff, timestamp: Date.now() });
       return {
-        content: [{ type: "text", text: "Handoff saved. Stop after this response; do not start another GLLA item. The extension will replace this session and immediately resume the existing /goal. Your final response to the user must be no more than 1–2 concise sentences describing what the just-completed item accomplished and the verification result; do not repeat the handoff or describe the rotation mechanics." }],
+        content: [{ type: "text", text: "Handoff saved. Stop after this response; do not start another work unit in the still-open GLLA task. The extension will replace this session and immediately resume the existing /goal. Your final response to the user must be no more than 1–2 concise sentences describing what the just-completed item accomplished and the verification result; do not repeat the handoff or describe the rotation mechanics." }],
         details: { rotationPending: true, inputTokens, thresholdTokens },
       };
     },
@@ -291,8 +299,11 @@ export default function (pi: ExtensionAPI) {
       `Previous session newly introduced input tokens: ${formatTokens(handoff.inputTokens)} / ${formatTokens(handoff.thresholdTokens)}`,
       `Working directory: ${handoff.cwd}`,
       "",
-      "## Just completed",
-      handoff.completedItem,
+      "## Parent GLLA task (continues; do not mark complete unless its acceptance criteria are met)",
+      handoff.parentTask,
+      "",
+      "## Work unit / checkpoint just completed",
+      handoff.workUnit,
       "",
       "## Progress",
       handoff.progress,
@@ -300,7 +311,10 @@ export default function (pi: ExtensionAPI) {
       "## Verification",
       handoff.verification,
       "",
-      "## Next frontier item",
+      "## Existing project progress source of truth (no separate rotator ledger)",
+      handoff.progressLocation,
+      "",
+      "## Next unit / selection rule",
       handoff.nextAction,
       "",
       "## Notes and constraints",
@@ -308,12 +322,12 @@ export default function (pi: ExtensionAPI) {
       "",
       "## Continuation rules",
       "1. Reconcile this handoff with the repository and the durable GLLA goal state; do not trust claims blindly.",
-      "2. Do not repeat the completed item unless verification or current repository state shows it is incomplete.",
-      "3. Continue the existing GLLA /goal; do not create a replacement goal.",
-      "4. Work on one open frontier item at a time and record progress in GLLA.",
-      "5. Do not claim whole-goal completion until its full acceptance contract is satisfied.",
-      "6. Start work immediately: after reconciling the handoff and GLLA state, continue the existing /goal on the specified next frontier item without asking the user for permission or waiting for another prompt.",
-      "7. Do not respond with a status-only summary. Begin executing the next item in this fresh session.",
+      "2. Do not repeat the just-finished unit unless verification or current repository/project-tracker state shows it is incomplete.",
+      "3. Continue the existing GLLA /goal and the same still-open parent task; do not create a replacement goal.",
+      "4. Use the project's existing progress tracker/source of truth to identify the next unprocessed unit. Do not create, update, or depend on a separate rotator-owned task ledger.",
+      "5. Keep the parent GLLA task open until its full acceptance contract is satisfied; a single function or sub-unit is not completion of the parent task.",
+      "6. Start work immediately: after reconciling the handoff, repository, project tracker, and GLLA state, continue with the next unit without asking the user for permission or waiting for another prompt.",
+      "7. Do not respond with a status-only summary. Begin executing the next unit in this fresh session.",
     ].join("\n");
 
     // Mark the old session as rotated before replacement. If Pi cancels or
