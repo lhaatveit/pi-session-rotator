@@ -40,12 +40,58 @@ function parseTokenAmount(raw: string): number | undefined {
   return Number.isSafeInteger(value) && value >= 1_000 ? value : undefined;
 }
 
-function usageInputTokens(message: unknown): number {
+interface UsageAccountingState {
+  totalInputTokens: number;
+  lastPromptInputTokens?: number;
+}
+
+function finiteTokenCount(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+}
+
+/**
+ * Estimate newly introduced prompt tokens, rather than summing every full prompt.
+ *
+ * Cache-aware providers expose uncached input and cache writes separately, so
+ * cacheRead is deliberately excluded: it is previously-seen context sent again.
+ * cacheWrite1h is a subset of cacheWrite and must not be added separately.
+ *
+ * Providers without cache accounting commonly report the whole prompt as
+ * usage.input on every request. For those, count only the increase over the
+ * previous prompt size. A decrease is treated as a context reset (e.g. compaction)
+ * and establishes a new baseline without subtracting already-counted session work.
+ */
+function accountUsage(message: unknown, state: UsageAccountingState): UsageAccountingState {
   const usage = asRecord(asRecord(message).usage);
-  // Pi reports uncached input, cache reads and cache writes separately.
-  // Add all three to measure total prompt tokens processed by this session.
-  const values = [usage.input, usage.cacheRead, usage.cacheWrite];
-  return values.reduce((sum, value) => sum + (typeof value === "number" && Number.isFinite(value) ? value : 0), 0);
+  const input = finiteTokenCount(usage.input);
+  const cacheRead = finiteTokenCount(usage.cacheRead);
+  const cacheWrite = finiteTokenCount(usage.cacheWrite);
+
+  if (input === 0 && cacheRead === 0 && cacheWrite === 0) return state;
+
+  let addedInputTokens: number;
+  if (cacheRead > 0 || cacheWrite > 0) {
+    // Pi's normalized Usage separates cache reads/writes from uncached input.
+    // cacheRead is repeated history; cacheWrite is newly introduced prompt data.
+    addedInputTokens = input + cacheWrite;
+  } else if (state.lastPromptInputTokens === undefined) {
+    // First observed request in a provider with no cache accounting.
+    addedInputTokens = input;
+  } else if (input >= state.lastPromptInputTokens) {
+    // The provider reports the full prompt each time: only count its growth.
+    addedInputTokens = input - state.lastPromptInputTokens;
+  } else {
+    // Prompt got shorter (usually compaction or branch/context reset).
+    addedInputTokens = 0;
+  }
+
+  // Keep a total-prompt-size baseline even when cache accounting is available,
+  // so a later cache miss/expiry can safely switch to the full-prompt delta path.
+  const promptSize = input + cacheRead + cacheWrite;
+  return {
+    totalInputTokens: state.totalInputTokens + addedInputTokens,
+    lastPromptInputTokens: promptSize,
+  };
 }
 
 function readJson(path: string): Config | undefined {
@@ -69,21 +115,16 @@ function formatTokens(value: number): string {
   return new Intl.NumberFormat("en-US").format(Math.floor(value));
 }
 
-function recoverUsage(entries: unknown[]): number {
-  let total = 0;
+function recoverUsage(entries: unknown[]): UsageAccountingState {
+  let state: UsageAccountingState = { totalInputTokens: 0 };
   for (const rawEntry of entries) {
     const entry = asRecord(rawEntry);
-    if (entry.customType === USAGE_ENTRY) {
-      const checkpoint = asRecord(entry.data).totalInputTokens;
-      if (typeof checkpoint === "number" && Number.isFinite(checkpoint)) total = checkpoint;
-      continue;
-    }
     if (entry.type === "message") {
       const message = asRecord(entry.message);
-      if (message.role === "assistant") total += usageInputTokens(message);
+      if (message.role === "assistant") state = accountUsage(message, state);
     }
   }
-  return total;
+  return state;
 }
 
 function recoverPending(entries: unknown[]): Handoff | undefined {
@@ -101,6 +142,7 @@ function recoverPending(entries: unknown[]): Handoff | undefined {
 
 export default function (pi: ExtensionAPI) {
   let inputTokens = 0;
+  let lastPromptInputTokens: number | undefined;
   let thresholdTokens = DEFAULT_THRESHOLD;
   let enabled = true;
   let configPath = join(homedir(), ".pi", "agent", "session-rotator.json");
@@ -135,8 +177,11 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("session_start", async (_event, ctx) => {
     loadConfig(ctx.cwd);
-    const entries = ctx.sessionManager.getEntries() as unknown[];
-    inputTokens = recoverUsage(entries);
+    // getBranch() gives the active path in chronological order, excluding abandoned branches.
+    const entries = ctx.sessionManager.getBranch() as unknown[];
+    const recoveredUsage = recoverUsage(entries);
+    inputTokens = recoveredUsage.totalInputTokens;
+    lastPromptInputTokens = recoveredUsage.lastPromptInputTokens;
     pendingHandoff = recoverPending(entries);
     internalCommandQueued = false;
     notifiedThreshold = false;
@@ -144,7 +189,7 @@ export default function (pi: ExtensionAPI) {
     if (pendingHandoff) {
       notify(ctx, "A session rotation handoff is pending. Run /rotation recover to complete it.", "warning");
     } else if (due()) {
-      notify(ctx, `Session input-token threshold reached (${formatTokens(inputTokens)} / ${formatTokens(thresholdTokens)}). Finish the current GLLA work item, then rotate.`, "warning");
+      notify(ctx, `Session new-input-token threshold reached (${formatTokens(inputTokens)} / ${formatTokens(thresholdTokens)}). Finish the current GLLA work item, then rotate.`, "warning");
       notifiedThreshold = true;
     }
   });
@@ -152,22 +197,41 @@ export default function (pi: ExtensionAPI) {
   pi.on("message_end", async (event, ctx) => {
     const message = asRecord(event.message);
     if (message.role !== "assistant") return;
-    const added = usageInputTokens(message);
-    if (added <= 0) return;
-    inputTokens += added;
-    pi.appendEntry(USAGE_ENTRY, { totalInputTokens: inputTokens, addedInputTokens: added, timestamp: Date.now() });
+    const nextUsage = accountUsage(message, { totalInputTokens: inputTokens, lastPromptInputTokens });
+    const added = nextUsage.totalInputTokens - inputTokens;
+    inputTokens = nextUsage.totalInputTokens;
+    lastPromptInputTokens = nextUsage.lastPromptInputTokens;
+    if (added <= 0) {
+      // Persist the new prompt-size baseline too, especially after compaction.
+      pi.appendEntry(USAGE_ENTRY, {
+        version: 2,
+        totalInputTokens: inputTokens,
+        lastPromptInputTokens,
+        addedInputTokens: 0,
+        timestamp: Date.now(),
+      });
+      updateStatus(ctx);
+      return;
+    }
+    pi.appendEntry(USAGE_ENTRY, {
+      version: 2,
+      totalInputTokens: inputTokens,
+      lastPromptInputTokens,
+      addedInputTokens: added,
+      timestamp: Date.now(),
+    });
     updateStatus(ctx);
     if (due() && !notifiedThreshold) {
       notifiedThreshold = true;
-      notify(ctx, `Session rotation threshold reached (${formatTokens(inputTokens)} / ${formatTokens(thresholdTokens)}). Finish the current GLLA work item, then rotate.`, "warning");
+      notify(ctx, `Session new-input-token rotation threshold reached (${formatTokens(inputTokens)} / ${formatTokens(thresholdTokens)}). Finish the current GLLA work item, then rotate.`, "warning");
     }
   });
 
   pi.on("before_agent_start", (event) => {
     const base = `\n\n<session-rotation-policy>\nWhen working on an active GLLA /goal, work sequentially through its frontier of open work items: choose one item, carry it to a stable and verifiable stopping point, record its status/evidence in GLLA, and only then move to another item. Avoid spreading partial implementation across several open items. At each completed item boundary, consider whether a fresh session would reduce accumulated-context errors. You may call rotate_session before the token threshold if rotation is useful; otherwise continue in the current session. Session rotation is independent of GLLA compaction; ordinary compaction may still happen.\n</session-rotation-policy>`;
     const dueInstruction = due()
-      ? `\n\n<session-rotation-due>\nThe cumulative input-token threshold for this Pi session has been reached (${formatTokens(inputTokens)} / ${formatTokens(thresholdTokens)}). This is now a mandatory rotation at the next safe GLLA item boundary, not an instruction to interrupt the current item. Do not begin another item after completing the current one. Record its status/evidence in GLLA, then call rotate_session with an accurate handoff if other open items remain. If the current item is not yet at a safe boundary, keep working until it is. If the goal has no remaining work, let GLLA complete its normal verification instead of rotating.\n</session-rotation-due>`
-      : `\n\n<session-rotation-budget>\nCurrent cumulative session input: ${formatTokens(inputTokens)} / ${formatTokens(thresholdTokens)} tokens. The threshold has not been reached. Rotation is optional: at a completed GLLA item boundary, use the glla-session-rotation skill to decide whether to rotate or continue. Do not rotate in the middle of an item merely to reset the counter.\n</session-rotation-budget>`;
+      ? `\n\n<session-rotation-due>\nThe new-input-token threshold for this Pi session has been reached (${formatTokens(inputTokens)} / ${formatTokens(thresholdTokens)}). This is now a mandatory rotation at the next safe GLLA item boundary, not an instruction to interrupt the current item. Do not begin another item after completing the current one. Record its status/evidence in GLLA, then call rotate_session with an accurate handoff if other open items remain. If the current item is not yet at a safe boundary, keep working until it is. If the goal has no remaining work, let GLLA complete its normal verification instead of rotating.\n</session-rotation-due>`
+      : `\n\n<session-rotation-budget>\nCurrent new session input (reused context excluded): ${formatTokens(inputTokens)} / ${formatTokens(thresholdTokens)} tokens. The threshold has not been reached. Rotation is optional: at a completed GLLA item boundary, use the glla-session-rotation skill to decide whether to rotate or continue. Do not rotate in the middle of an item merely to reset the counter.\n</session-rotation-budget>`;
     return { systemPrompt: `${event.systemPrompt}${base}${dueInstruction}` };
   });
 
@@ -224,7 +288,7 @@ export default function (pi: ExtensionAPI) {
       "# GLLA session handoff",
       "",
       `Created: ${handoff.createdAt}`,
-      `Previous session input tokens: ${formatTokens(handoff.inputTokens)} / ${formatTokens(handoff.thresholdTokens)}`,
+      `Previous session newly introduced input tokens: ${formatTokens(handoff.inputTokens)} / ${formatTokens(handoff.thresholdTokens)}`,
       `Working directory: ${handoff.cwd}`,
       "",
       "## Just completed",
@@ -314,7 +378,7 @@ export default function (pi: ExtensionAPI) {
       const action = (parts[0] ?? "status").toLowerCase();
       if (action === "status") {
         const pending = pendingHandoff ? "; handoff pending" : "";
-        ctx.ui.notify(`Session rotation ${enabled ? "enabled" : "disabled"}: ${formatTokens(inputTokens)} / ${formatTokens(thresholdTokens)} cumulative input tokens${due() ? " (rotation required at next item boundary)" : " (optional rotation)"}${pending}`, due() ? "warning" : "info");
+        ctx.ui.notify(`Session rotation ${enabled ? "enabled" : "disabled"}: ${formatTokens(inputTokens)} / ${formatTokens(thresholdTokens)} new input tokens (reused context excluded)${due() ? " (rotation required at next item boundary)" : " (optional rotation)"}${pending}`, due() ? "warning" : "info");
         return;
       }
       if (action === "set" || action === "threshold") {
@@ -328,7 +392,7 @@ export default function (pi: ExtensionAPI) {
         writeJsonAtomic(configPath, { ...config, enabled, thresholdTokens });
         notifiedThreshold = false;
         updateStatus(ctx);
-        ctx.ui.notify(`Session rotation consideration threshold set to ${formatTokens(thresholdTokens)} cumulative input tokens.`, "info");
+        ctx.ui.notify(`Session rotation consideration threshold set to ${formatTokens(thresholdTokens)} new input tokens (reused context excluded).`, "info");
         return;
       }
       if (action === "enable" || action === "disable") {

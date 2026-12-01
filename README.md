@@ -17,8 +17,9 @@ Reload Pi (`/reload`) or restart it. Install/load this extension **after** GLLA 
 ## Defaults
 
 - Cumulative input-token threshold: **1,000,000 per Pi session**.
-- Counts provider-reported `input + cacheRead + cacheWrite` for assistant model requests.
+- Counts newly introduced prompt tokens, not repeated full-context request totals. For cache-aware providers it adds uncached `input + cacheWrite` and excludes `cacheRead` (reused history). For providers that report only full prompt size, it counts the increase from the previous request and resets the baseline when prompt size drops after compaction. `cacheWrite1h` is a subset of `cacheWrite` and is not double-counted.
 - The counter survives compaction within the session and resets in a genuinely new session.
+- For local OpenAI-compatible servers that report the full prompt on every request but do not expose cache accounting, the extension uses prompt-size deltas. Example: requests reporting 30k, 35k, and 42k input tokens contribute 30k + 5k + 7k = 42k, not 107k. If compaction reduces the prompt to 12k, that becomes the new baseline; the next 14k request contributes another 2k.
 - The threshold is a **decision threshold**, not an automatic rotation timer. Below it, the model may rotate proactively at a good completed-item boundary or continue. At/above it, the model must finish the current item and rotate before starting another open item. It never interrupts a running tool or edit.
 - Once the model records a completed item and calls `rotate_session`, the extension waits for Pi to settle, creates a child session, injects a structured handoff, and invokes `/goal resume` immediately. The replacement session starts the next open item without waiting for another user prompt. The old session responds with at most 1–2 concise sentences describing the item just completed and its verification outcome.
 - GLLA's compactor remains enabled. Compaction and session rotation are separate mechanisms.
@@ -56,7 +57,7 @@ A project-local `.pi/session-rotator.json` overrides the global file. Example:
 - Use this with GLLA `/goal`. The skill directs the model to work through one open frontier item at a time and rotate only after an item reaches a durable stopping point.
 - The extension does not decide whether a task is complete. The model uses the `glla-session-rotation` skill to work one frontier item at a time and decide whether to rotate. Below the threshold, rotation is optional; at/above it, rotation is required at the next safe item boundary if open items remain. The model must record the task in GLLA and provide an honest verification summary before calling `rotate_session`.
 - The extension deliberately does not disable or replace GLLA compaction.
-- Usage totals depend on provider usage metadata. If a provider omits usage or reports cache accounting differently, the threshold is an estimate for that provider.
+- Usage totals depend on provider usage metadata. For providers with cache accounting, reused cache-read tokens are excluded. For providers without cache accounting (common with local OpenAI-compatible servers), the extension estimates newly introduced tokens from the increase in prompt size between requests; after compaction or a shorter context it resets the prompt-size baseline. This avoids repeatedly counting the entire conversation, but the delta is necessarily approximate if the provider does not expose per-message token counts.
 - The new session is linked to its parent. Its initial handoff is reconciled against the repository and GLLA state before immediately continuing the next open item. The old session gives the user only a 1–2 sentence completion note when rotating.
 
 ## Compatibility

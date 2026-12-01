@@ -17,7 +17,7 @@ Use this workflow when an active `pi-goal-list-loop-audit` `/goal` is driving su
 
 ## Decide when to rotate
 
-The extension tracks cumulative provider-reported input tokens for the current Pi session, including cache-read and cache-write input tokens. The default consideration threshold is 1,000,000. Compaction does not reset this session counter; a genuinely new session does.
+The extension tracks newly introduced prompt tokens for the current Pi session, not the full prompt size on every API request. For cache-aware providers it counts uncached `input + cacheWrite` and excludes `cacheRead`, because cache reads are previously-seen context. For providers without cache accounting it counts only the increase in full prompt size between requests; if the prompt gets shorter (typically after compaction), it resets the prompt-size baseline without reducing the accumulated session total. The default consideration threshold is 1,000,000. Compaction does not reset the accumulated counter; a genuinely new session does.
 
 At every completed frontier-item boundary:
 
